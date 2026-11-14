@@ -8,8 +8,6 @@ Play chords with your hands using your webcam. Use one hand for the chord, the o
 
 Open `hand_synth.html` in Chrome, allow the camera and press Start.
 
-```
-
 ## Controls
 
 Right hand plays chords:
