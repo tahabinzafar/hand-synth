@@ -1,0 +1,363 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Hand Synth</title>
+<style>
+  :root { --green: #39ff14; --dim: #1f6b2a; --orange: #f6ad55; }
+  body { margin: 0; min-height: 100vh; background: radial-gradient(circle at 50% 0, #0d1a10, #030504 70%); color: #9fb8a3;
+         font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; display: flex; flex-direction: column; align-items: center; }
+  #stage { position: relative; width: 1000px; max-width: 100vw; aspect-ratio: 4 / 3; margin-top: 24px; overflow: hidden;
+           border: 1px solid #1c2e20; border-radius: 14px; background: #000; box-shadow: 0 0 60px #0f3d1a55; }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+  #wave { top: auto; bottom: 0; height: 150px; transform: none; background: linear-gradient(transparent, #0007); }
+  #hud { position: absolute; top: 16px; left: 20px; right: 20px; display: flex; justify-content: space-between; pointer-events: none; }
+  .label { font-size: 10px; letter-spacing: 2px; color: #5c7a62; }
+  #chord { font-size: 30px; font-weight: 700; color: var(--green); text-shadow: 0 0 12px var(--green); min-height: 36px; }
+  #volrow { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  #volwrap { width: 140px; height: 4px; background: #1b2a1e; border-radius: 2px; }
+  #vol { height: 100%; width: 80%; background: var(--orange); box-shadow: 0 0 8px var(--orange); border-radius: 2px; }
+  #volpct { color: var(--orange); width: 36px; }
+  #shape { margin-top: 8px; color: #5c7a62; }
+  #start { position: absolute; inset: 0; margin: auto; width: 180px; height: 48px; font: inherit; font-size: 14px; letter-spacing: 3px;
+           color: var(--green); background: #000a; border: 1px solid var(--green); border-radius: 6px; cursor: pointer; box-shadow: 0 0 20px #39ff1444; }
+  #start:disabled { color: #4a6650; border-color: #1c2e20; box-shadow: none; cursor: wait; }
+  #help { max-width: 1000px; padding: 16px 20px; line-height: 1.8; }
+  b { color: #d6e8d9; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <canvas id="wave"></canvas>
+  <div id="hud">
+    <div>
+      <div class="label">CHORD</div>
+      <div id="chord">–</div>
+      <div id="volrow"><span class="label">VOL</span><div id="volwrap"><div id="vol"></div></div><span id="volpct">80%</span></div>
+      <div id="shape"></div>
+    </div>
+  </div>
+  <button id="start" disabled>LOADING…</button>
+</div>
+<div id="help">
+  <b>Chord hand</b> (<span id="chordHand">right</span>): <span id="legend"></span><br>
+  For C, G and Am keep the thumb tucked; with the thumb out they become E, D and A.<br>
+  <b>Volume hand</b> (<span id="volHand">left</span>): make an <b>L</b> with thumb and index, then open or close the gap.
+  Drop the L and the volume stays where you left it.<br>
+  Press <b>S</b> to swap hands.
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+// MIDI notes, first one is the bass
+const CHORDS = {
+  C:  [48, 60, 64, 67],
+  Dm: [38, 53, 57, 62],
+  Em: [40, 52, 55, 59],
+  F:  [41, 53, 57, 60],
+  G:  [43, 55, 59, 62],
+  Am: [45, 57, 60, 64],
+  E:  [40, 56, 59, 64],
+  D:  [38, 54, 57, 62],
+  A:  [45, 57, 61, 64],
+  Bb: [46, 53, 58, 62],
+  Fm: [41, 53, 56, 60],
+  G7: [43, 53, 59, 62],
+};
+
+// shape = thumb, index, middle, ring, pinky (1 = up)
+const GESTURES = [
+  { shapes: ["00000"],          name: null, hint: "fist" },
+  { shapes: ["01000"],          name: "C",  hint: "index" },
+  { shapes: ["01100"],          name: "G",  hint: "index + middle" },
+  { shapes: ["01110"],          name: "Am", hint: "three fingers" },
+  { shapes: ["01111", "11111"], name: "F",  hint: "four fingers or open palm" },
+  { shapes: ["00001"],          name: "Dm", hint: "pinky" },
+  { shapes: ["01001"],          name: "Em", hint: "index + pinky (rock)" },
+  { shapes: ["10000"],          name: "E",  hint: "thumbs up" },
+  { shapes: ["11000"],          name: "D",  hint: "L shape" },
+  { shapes: ["11100"],          name: "A",  hint: "thumb + index + middle" },
+  { shapes: ["10001"],          name: "Bb", hint: "thumb + pinky (shaka)" },
+  { shapes: ["11001"],          name: "G7", hint: "thumb + index + pinky" },
+  { shapes: ["00111", "10111"], name: "Fm", hint: "OK sign" },
+];
+const SHAPE_TO_CHORD = {};
+GESTURES.forEach(g => g.shapes.forEach(s => SHAPE_TO_CHORD[s] = g.name));
+
+const STABLE_FRAMES = 4;
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), cctx = canvas.getContext("2d");
+const startBtn = $("start");
+
+let landmarker, drawer;
+let swap = false;
+let volume = 0.8;
+let current = null, pending, pendingCount = 0;
+
+// ---------- audio ----------
+let ctx, master, analyser, waveBuf, voice = null;
+const GREEN = "#39ff14";
+const DOT = "#0b7a2b";
+const ORANGE = "#f6ad55";
+const hz = m => 440 * 2 ** ((m - 69) / 12);
+
+function initAudio() {
+  ctx = new AudioContext();
+  master = ctx.createGain();
+  master.gain.value = volume;
+
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -6;
+  comp.knee.value = 0;
+  comp.ratio.value = 20;
+  comp.attack.value = 0.003;
+  comp.release.value = 0.1;
+  const out = ctx.createGain();
+  out.gain.value = 1.8;
+  const verb = ctx.createConvolver();
+  verb.buffer = impulse(2.5);
+  const wet = ctx.createGain();
+  wet.gain.value = 0.3;
+
+  master.connect(comp);
+  master.connect(verb);
+  verb.connect(wet);
+  wet.connect(comp);
+  comp.connect(out);
+  out.connect(ctx.destination);
+
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  waveBuf = new Float32Array(analyser.fftSize);
+  out.connect(analyser);
+}
+
+function impulse(seconds) {
+  const len = ctx.sampleRate * seconds;
+  const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3;
+  }
+  return buf;
+}
+
+function playChord(name) {
+  const t = ctx.currentTime;
+  if (voice) release(voice, t);
+  voice = null;
+  if (!name) return;
+
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(1, t + 0.08);
+
+  const lp = ctx.createBiquadFilter();
+  lp.type = "lowpass";
+  lp.frequency.value = 1800;
+  lp.connect(g);
+  g.connect(master);
+
+  const oscs = [];
+  CHORDS[name].forEach((note, i) => {
+    const bass = i === 0;
+    for (const detune of [-7, 7]) {
+      const o = ctx.createOscillator();
+      o.type = bass ? "triangle" : "sawtooth";
+      o.frequency.value = hz(note);
+      o.detune.value = detune;
+      const og = ctx.createGain();
+      og.gain.value = bass ? 0.25 : 0.08;
+      o.connect(og);
+      og.connect(lp);
+      o.start(t);
+      oscs.push(o);
+    }
+  });
+  voice = { g, oscs };
+}
+
+function release(v, t) {
+  v.g.gain.cancelScheduledValues(t);
+  v.g.gain.setValueAtTime(v.g.gain.value, t);
+  v.g.gain.linearRampToValueAtTime(0, t + 0.25);
+  v.oscs.forEach(o => o.stop(t + 0.3));
+}
+
+function setVolume(v) {
+  volume = v;
+  master.gain.setTargetAtTime(v, ctx.currentTime, 0.03);
+  $("vol").style.width = `${v * 100}%`;
+  $("volpct").textContent = `${Math.round(v * 100)}%`;
+}
+
+// ---------- gestures ----------
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = v => Math.min(1, Math.max(0, v));
+
+// p: 21 landmarks in pixel space
+function fingers(p) {
+  const palm = dist(p[0], p[9]);
+  const ext = (tip, pip) => dist(p[0], p[tip]) > dist(p[0], p[pip]) * 1.1;
+  return {
+    thumb: dist(p[4], p[5]) > palm * 0.7,
+    index: ext(8, 6),
+    middle: ext(12, 10),
+    ring: ext(16, 14),
+    pinky: ext(20, 18),
+    palm,
+  };
+}
+
+function onChordGesture(key) {
+  $("shape").textContent = key;
+  if (!(key in SHAPE_TO_CHORD)) return;
+  const name = SHAPE_TO_CHORD[key];
+  if (name === pending) pendingCount++;
+  else { pending = name; pendingCount = 1; }
+  if (pendingCount >= STABLE_FRAMES && name !== current) {
+    current = name;
+    playChord(name);
+    $("chord").textContent = name ?? "–";
+  }
+}
+
+// ---------- waveform ----------
+const wave = $("wave"), wctx = wave.getContext("2d");
+
+function drawWave() {
+  const W = wave.width, H = wave.height;
+  analyser.getFloatTimeDomainData(waveBuf);
+
+  // start at a rising zero crossing so the line holds still instead of scrolling
+  const n = waveBuf.length / 2;
+  let start = 0;
+  for (let i = 1; i < n; i++) {
+    if (waveBuf[i - 1] < 0 && waveBuf[i] >= 0) { start = i; break; }
+  }
+
+  wctx.clearRect(0, 0, W, H);
+
+  wctx.shadowBlur = 0;
+  wctx.strokeStyle = "#39ff1418";
+  wctx.lineWidth = 1;
+  const step = 25 * devicePixelRatio;
+  wctx.beginPath();
+  for (let x = 0; x < W; x += step) { wctx.moveTo(x, 0); wctx.lineTo(x, H); }
+  for (let y = H / 2 % step; y < H; y += step) { wctx.moveTo(0, y); wctx.lineTo(W, y); }
+  wctx.stroke();
+
+  wctx.strokeStyle = GREEN;
+  wctx.lineWidth = 2 * devicePixelRatio;
+  wctx.shadowColor = GREEN;
+  wctx.shadowBlur = 10;
+  wctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * W;
+    const y = H / 2 - waveBuf[start + i] * H * 0.45;
+    i ? wctx.lineTo(x, y) : wctx.moveTo(x, y);
+  }
+  wctx.stroke();
+}
+
+// ---------- main loop ----------
+let lastVideoTime = -1;
+
+function loop() {
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const res = landmarker.detectForVideo(video, performance.now());
+    cctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    let chordKey = "00000";
+    res.landmarks.forEach((lm, i) => {
+      // input frames are not mirrored, so MediaPipe's "Left" is the user's right hand
+      const isChordHand = (res.handednesses[i][0].categoryName === "Left") !== swap;
+      const p = lm.map(q => ({ x: q.x * canvas.width, y: q.y * canvas.height }));
+      const f = fingers(p);
+
+      cctx.shadowColor = DOT;
+      cctx.shadowBlur = 8;
+      drawer.drawLandmarks(lm, { color: DOT, fillColor: DOT, lineWidth: 1, radius: 4 });
+
+      if (isChordHand) {
+        chordKey = [f.thumb, f.index, f.middle, f.ring, f.pinky].map(Number).join("");
+      } else if (f.thumb && f.index && !f.middle && !f.ring && !f.pinky) {
+        const ratio = dist(p[4], p[8]) / f.palm;
+        const target = clamp((ratio - 0.25) / 1.1);
+        setVolume(volume + (target - volume) * 0.3);
+
+        cctx.strokeStyle = ORANGE;
+        cctx.shadowColor = ORANGE;
+        cctx.shadowBlur = 12;
+        cctx.lineWidth = 4;
+        cctx.beginPath();
+        cctx.moveTo(p[4].x, p[4].y);
+        cctx.lineTo(p[8].x, p[8].y);
+        cctx.stroke();
+      }
+    });
+    onChordGesture(chordKey);
+  }
+  drawWave();
+  requestAnimationFrame(loop);
+}
+
+// ---------- setup ----------
+async function loadModel() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  const opts = delegate => ({
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: "VIDEO",
+    numHands: 2,
+  });
+  try {
+    landmarker = await HandLandmarker.createFromOptions(fileset, opts("GPU"));
+  } catch {
+    landmarker = await HandLandmarker.createFromOptions(fileset, opts("CPU"));
+  }
+  drawer = new DrawingUtils(cctx);
+  startBtn.disabled = false;
+  startBtn.textContent = "START";
+}
+
+startBtn.onclick = async () => {
+  startBtn.remove();
+  initAudio();
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  $("stage").style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+  wave.width = wave.clientWidth * devicePixelRatio;
+  wave.height = wave.clientHeight * devicePixelRatio;
+  setVolume(volume);
+  requestAnimationFrame(loop);
+};
+
+$("legend").innerHTML = GESTURES
+  .map(g => `${g.hint} = <b>${g.name ?? "silence"}</b>`)
+  .join(", ");
+
+addEventListener("keydown", e => {
+  if (e.key.toLowerCase() !== "s") return;
+  swap = !swap;
+  $("chordHand").textContent = swap ? "left" : "right";
+  $("volHand").textContent = swap ? "right" : "left";
+});
+
+loadModel().catch(err => {
+  startBtn.textContent = "MODEL FAILED";
+  console.error(err);
+});
+</script>
+</body>
+</html>
