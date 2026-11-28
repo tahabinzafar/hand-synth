@@ -2,8 +2,6 @@
 
 Play chords with your hands using your webcam. Use one hand for the chord, the other to control the volume.
 
-![screenshot](screenshot.png)
-
 ## How to run
 
 Open `hand_synth.html` in Chrome, allow the camera and press Start.
